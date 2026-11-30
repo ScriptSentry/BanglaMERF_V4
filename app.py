@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-import os
+import gc
+import logging
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -16,6 +18,18 @@ TEXT_ARCHIVE = "best_checkpoint.zip"
 ROOT = Path(".model_cache")
 ARTIFACTS = ROOT / "artifacts"
 TEXT_DIR = ARTIFACTS / "best_checkpoint"
+LOGGER = logging.getLogger("banglamerf")
+
+
+def current_rss_mb() -> float | None:
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as status_file:
+            for line in status_file:
+                if line.startswith("VmRSS:"):
+                    return round(int(line.split()[1]) / 1024, 1)
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
 
 
 def _safe_extract(zip_path: Path, destination: Path) -> None:
@@ -97,14 +111,29 @@ def _prepare_model_files(token: str) -> tuple[Path, Path, Path]:
 def load_inference_service(_token: str):
     from inference import BanglaMERFInference
 
-    fusion_path, scaler_path, text_dir = _prepare_model_files(_token)
-    return BanglaMERFInference(
-        checkpoint_path=fusion_path,
-        scaler_path=scaler_path,
-        text_checkpoint_path=text_dir,
-        device="cpu",
-        local_files_only=True,
-    )
+    started = time.perf_counter()
+    rss_before = current_rss_mb()
+    LOGGER.info("Inference service initialization started; RSS=%s MiB", rss_before)
+    try:
+        fusion_path, scaler_path, text_dir = _prepare_model_files(_token)
+        service = BanglaMERFInference(
+            checkpoint_path=fusion_path,
+            scaler_path=scaler_path,
+            text_checkpoint_path=text_dir,
+            device="cpu",
+            local_files_only=True,
+        )
+        LOGGER.info(
+            "Inference service initialized in %.2fs; RSS before=%s MiB, after=%s MiB",
+            time.perf_counter() - started, rss_before, current_rss_mb(),
+        )
+        return service
+    except Exception:
+        LOGGER.exception(
+            "Inference service initialization failed after %.2fs; RSS=%s MiB",
+            time.perf_counter() - started, current_rss_mb(),
+        )
+        raise
 
 
 def main() -> None:
@@ -164,12 +193,24 @@ def main() -> None:
                 handle.write(video.getbuffer())
                 temp_path = Path(handle.name)
 
+            rss_before_prediction = current_rss_mb()
+            prediction_started = time.perf_counter()
+            LOGGER.info(
+                "Prediction request started; RSS before=%s MiB; upload_bytes=%s",
+                rss_before_prediction, temp_path.stat().st_size,
+            )
             with st.spinner(
                 "Preparing private model files and analysing the video. "
                 "The first run may take several minutes."
             ):
                 service = load_inference_service(token)
                 result = service.predict_video(temp_path, transcript)
+            prediction_seconds = time.perf_counter() - prediction_started
+            rss_after_prediction = current_rss_mb()
+            LOGGER.info(
+                "Prediction completed in %.2fs; RSS before=%s MiB, after=%s MiB",
+                prediction_seconds, rss_before_prediction, rss_after_prediction,
+            )
 
             st.success("Analysis complete")
             st.metric(
@@ -190,6 +231,10 @@ def main() -> None:
                 f"of {audit.get('sampled_frames', 5)} sampled frames**"
             )
             st.caption(result.get("disclaimer", "Research prototype output."))
+            with st.expander("Runtime diagnostics"):
+                st.write(f"Prediction duration: **{prediction_seconds:.2f} seconds**")
+                st.write(f"Memory before prediction: **{rss_before_prediction if rss_before_prediction is not None else 'Unavailable'} MiB**")
+                st.write(f"Memory after prediction: **{rss_after_prediction if rss_after_prediction is not None else 'Unavailable'} MiB**")
 
             # Display the exact five frames and face crops already used during
             # inference. This section performs no additional video processing.
@@ -203,7 +248,6 @@ def main() -> None:
                     zip(frame_images, face_images), start=1
                 ):
                     detail = frame_details[index - 1] if index - 1 < len(frame_details) else {}
-                    detected = detail.get("face_detected", False)
                     fraction = detail.get("sampling_fraction", 0)
                     timestamp = detail.get("timestamp_seconds")
                     st.markdown(
@@ -212,20 +256,25 @@ def main() -> None:
                     )
                     left, right = st.columns(2)
                     with left:
-                        st.image(frame_image, caption="Original sampled frame", use_container_width=True)
+                        st.image(frame_image, caption="Original sampled frame (resized preview)", use_container_width=True)
                     with right:
                         if face_image is not None:
-                            st.image(face_image, caption="Detected face crop", use_container_width=True)
+                            st.image(face_image, caption="Detected face crop (resized preview)", use_container_width=True)
                         else:
                             st.info("No face detected in this frame.")
             else:
                 st.warning("Frame preview data was not returned by inference.")
         except Exception as exc:
-            st.error("Analysis failed.")
+            LOGGER.exception(
+                "Analysis failed; RSS=%s MiB",
+                current_rss_mb(),
+            )
+            st.error("Analysis failed. Technical details are shown below.")
             st.exception(exc)
         finally:
             if temp_path is not None:
                 temp_path.unlink(missing_ok=True)
+            gc.collect()
 
 
 if __name__ == "__main__":
