@@ -190,6 +190,36 @@ def main() -> None:
                 f"of {audit.get('sampled_frames', 5)} sampled frames**"
             )
             st.caption(result.get("disclaimer", "Research prototype output."))
+
+            # Display the exact five frames and face crops already used during
+            # inference. This section performs no additional video processing.
+            st.markdown("#### Visual Frame Check")
+            frame_images = audit.get("original_frames_rgb", [])
+            face_images = audit.get("face_crops_rgb", [])
+            frame_details = audit.get("face_detection", [])
+
+            if frame_images and len(frame_images) == len(face_images) == 5:
+                for index, (frame_image, face_image) in enumerate(
+                    zip(frame_images, face_images), start=1
+                ):
+                    detail = frame_details[index - 1] if index - 1 < len(frame_details) else {}
+                    detected = detail.get("face_detected", False)
+                    fraction = detail.get("sampling_fraction", 0)
+                    timestamp = detail.get("timestamp_seconds")
+                    st.markdown(
+                        f"**Sample {index} — {fraction:.0%} of video**"
+                        + (f" | {timestamp:.2f}s" if timestamp is not None else "")
+                    )
+                    left, right = st.columns(2)
+                    with left:
+                        st.image(frame_image, caption="Original sampled frame", use_container_width=True)
+                    with right:
+                        if face_image is not None:
+                            st.image(face_image, caption="Detected face crop", use_container_width=True)
+                        else:
+                            st.info("No face detected in this frame.")
+            else:
+                st.warning("Frame preview data was not returned by inference.")
         except Exception as exc:
             st.error("Analysis failed.")
             st.exception(exc)
