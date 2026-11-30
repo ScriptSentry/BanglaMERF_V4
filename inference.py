@@ -60,7 +60,7 @@ def _current_rss_mb() -> float | None:
 
 def _preview_rgb(image_bgr: np.ndarray, max_size: tuple[int, int]) -> np.ndarray:
     """Create a small RGB preview without changing the model's input image."""
-    preview = Image.fromarray(image_bgr[:, :, ::-1])
+    preview = Image.fromarray(np.ascontiguousarray(image_bgr[:, :, ::-1]))
     preview.thumbnail(max_size, Image.Resampling.LANCZOS)
     return np.asarray(preview).copy()
 
