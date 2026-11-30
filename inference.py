@@ -29,7 +29,8 @@ from encoders import (
 from model import LABELS, build_v4_model
 from preprocessing import (
     extract_audio_from_video,
-    extract_five_face_crops,
+    sample_video_frames,
+    detect_largest_retinaface_crop,
     load_audio_mono,
 )
 
@@ -294,7 +295,25 @@ class BanglaMERFInference:
         finally:
             audio_path.unlink(missing_ok=True)
 
-        face_crops, face_metadata = extract_five_face_crops(video_path)
+        # Decode the five protocol frames once, retain originals for the UI,
+        # and run RetinaFace on those exact frames.
+        frame_records = sample_video_frames(video_path)
+        face_crops = []
+        face_metadata = []
+        for record in frame_records:
+            crop, face_info = detect_largest_retinaface_crop(
+                record["frame_bgr"]
+            )
+            face_crops.append(crop)
+            face_metadata.append({
+                "sample_no": record["sample_no"],
+                "sampling_fraction": record["sampling_fraction"],
+                "frame_index": record["frame_index"],
+                "timestamp_seconds": record["timestamp_seconds"],
+                "face_detected": crop is not None,
+                "face": face_info,
+            })
+
         # RetinaFace crops are returned in OpenCV BGR order; the visual
         # encoder's NumPy convention is RGB, so convert explicitly.
         rgb_crops = [
@@ -314,10 +333,20 @@ class BanglaMERFInference:
             visual_features=visual_x,
             visual_mask=visual_mask,
         )
+        # Keep lightweight display-ready images with the result so the app
+        # does not decode the video or rerun face detection after prediction.
         result["visual_audit"] = {
             "sampled_frames": len(face_metadata),
             "valid_face_frames": int(visual_mask.sum()),
             "face_detection": face_metadata,
+            "original_frames_rgb": [
+                record["frame_bgr"][:, :, ::-1].copy()
+                for record in frame_records
+            ],
+            "face_crops_rgb": [
+                None if crop is None else crop[:, :, ::-1].copy()
+                for crop in face_crops
+            ],
         }
         result["model"] = "BanglaMERF V4"
         result["disclaimer"] = (
