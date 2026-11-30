@@ -346,9 +346,13 @@ class ResNet50VisualEncoder:
     def encode(
         self,
         face_crops: Sequence[Image.Image | np.ndarray | torch.Tensor],
-        batch_size: int = 16,
+        batch_size: int = 1,
     ) -> torch.Tensor:
-        """Return [number_of_crops, 2048] frozen Keras ResNet50 features."""
+        """Return [number_of_crops, 2048] frozen Keras ResNet50 features.
+
+        Small batches bound peak TensorFlow activation memory. The default of
+        one preserves the same per-image preprocessing and model computation.
+        """
         if batch_size < 1:
             raise ValueError("batch_size must be positive.")
         if not face_crops:
@@ -359,10 +363,12 @@ class ResNet50VisualEncoder:
             crop_batch = face_crops[start : start + batch_size]
             x = self.preprocess(crop_batch)
             with self.tf.device(self.tf_device):
-                features = self.backbone.predict(
-                    x, batch_size=batch_size, verbose=0
-                )
+                # Direct eager inference avoids Keras predict() data-adapter
+                # and prediction-loop overhead for these tiny (<=5) frame batches.
+                x_tensor = self.tf.convert_to_tensor(x, dtype=self.tf.float32)
+                features = self.backbone(x_tensor, training=False).numpy()
             outputs.append(np.asarray(features, dtype=np.float32))
+            del x, x_tensor, features
 
         combined = np.concatenate(outputs, axis=0)
         return torch.from_numpy(combined).to(self.device)
@@ -370,7 +376,7 @@ class ResNet50VisualEncoder:
     def encode_five_frames(
         self,
         face_crops: Sequence[Image.Image | np.ndarray | torch.Tensor | None],
-        batch_size: int = 16,
+        batch_size: int = 1,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Encode five frame slots; missing crops become zero vectors + False mask."""
         if len(face_crops) != DEFAULT_VISUAL_FRAMES:
