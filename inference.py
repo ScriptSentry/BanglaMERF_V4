@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+import gc
 import logging
 import time
 
@@ -314,7 +315,10 @@ class BanglaMERFInference:
 
         stage_started = time.perf_counter()
         text_x, text_mask = self.text_encoder.encode_numpy(transcript)
-        LOGGER.info("Text encoding completed in %.2fs", time.perf_counter() - stage_started)
+        LOGGER.info(
+            "Text encoding completed in %.2fs; RSS=%s MiB",
+            time.perf_counter() - stage_started, _current_rss_mb(),
+        )
 
         # Use a temporary WAV and always clean it up after WavLM extraction.
         stage_started = time.perf_counter()
@@ -326,11 +330,15 @@ class BanglaMERFInference:
             audio_path.unlink(missing_ok=True)
             if "waveform" in locals():
                 del waveform
-        LOGGER.info("Audio extraction and encoding completed in %.2fs", time.perf_counter() - stage_started)
+        LOGGER.info(
+            "Audio extraction and encoding completed in %.2fs; RSS=%s MiB",
+            time.perf_counter() - stage_started, _current_rss_mb(),
+        )
 
         # Decode the five protocol frames once and run RetinaFace on those exact frames.
         stage_started = time.perf_counter()
         frame_records = sample_video_frames(video_path)
+        LOGGER.info("Five video frames sampled; RSS=%s MiB", _current_rss_mb())
         face_crops: list[np.ndarray | None] = []
         face_metadata = []
         for record in frame_records:
@@ -345,12 +353,22 @@ class BanglaMERFInference:
                 "face": face_info,
             })
 
+        LOGGER.info(
+            "RetinaFace detection completed; valid_faces=%s/5; RSS=%s MiB",
+            sum(crop is not None for crop in face_crops), _current_rss_mb(),
+        )
+
         # Preserve the exact model inputs. Resizing below is only for UI previews.
         rgb_crops = [None if crop is None else crop[:, :, ::-1].copy() for crop in face_crops]
-        visual_x_tensor, visual_mask_tensor = self.visual_encoder.encode_five_frames(rgb_crops)
+        visual_x_tensor, visual_mask_tensor = self.visual_encoder.encode_five_frames(
+            rgb_crops, batch_size=1
+        )
         visual_x = visual_x_tensor.detach().cpu().numpy().astype(np.float32)
         visual_mask = visual_mask_tensor.detach().cpu().numpy().astype(bool)
-        LOGGER.info("Frame sampling, face detection and visual encoding completed in %.2fs", time.perf_counter() - stage_started)
+        LOGGER.info(
+            "Frame sampling, face detection and visual encoding completed in %.2fs; RSS=%s MiB",
+            time.perf_counter() - stage_started, _current_rss_mb(),
+        )
 
         original_previews = [
             _preview_rgb(record["frame_bgr"], PREVIEW_FRAME_MAX_SIZE)
@@ -361,6 +379,12 @@ class BanglaMERFInference:
             for crop in face_crops
         ]
 
+        # Previews and feature arrays are sufficient; release full-resolution
+        # decoded frames/crops before allocating fusion tensors.
+        del frame_records, face_crops, rgb_crops
+        gc.collect()
+        LOGGER.info("Released full-resolution video intermediates; RSS=%s MiB", _current_rss_mb())
+
         stage_started = time.perf_counter()
         result = self.predict_features(
             text_features=text_x,
@@ -369,7 +393,10 @@ class BanglaMERFInference:
             visual_features=visual_x,
             visual_mask=visual_mask,
         )
-        LOGGER.info("Fusion prediction completed in %.2fs", time.perf_counter() - stage_started)
+        LOGGER.info(
+            "Fusion prediction completed in %.2fs; RSS=%s MiB",
+            time.perf_counter() - stage_started, _current_rss_mb(),
+        )
 
         result["visual_audit"] = {
             "sampled_frames": len(face_metadata),
@@ -385,10 +412,10 @@ class BanglaMERFInference:
             "Research prototype output; not a clinical or psychological assessment."
         )
 
-        # Release full-resolution media and intermediate arrays before returning.
-        del frame_records, face_crops, rgb_crops
+        # Release feature arrays and temporary tensors before returning.
         del text_x, text_mask, audio_x, visual_x, visual_mask
         del visual_x_tensor, visual_mask_tensor
+        gc.collect()
         rss_after = _current_rss_mb()
         LOGGER.info(
             "Video inference completed in %.2fs; RSS before=%s MiB, after=%s MiB",
