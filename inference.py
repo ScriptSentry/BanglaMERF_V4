@@ -1,20 +1,20 @@
-"""End-to-end V4 inference pipeline.
+"""End-to-end inference pipeline for the trained BanglaMERF V4 model.
 
-Loads the trained fusion checkpoint and modality scalers, extracts token/frame
-representations from a transcript and video, normalizes valid feature positions,
-and returns four-class probabilities.
+The pipeline:
+1. Encodes the supplied transcript as 128 BanglaBERT token states.
+2. Extracts mono 16 kHz audio and WavLM temporal states from the uploaded video.
+3. Samples five frames and extracts RetinaFace/ResNet50 face representations.
+4. Applies the saved Phase 6.2 StandardScaler parameters to valid positions.
+5. Runs the trained V4 fusion model and returns four-class probabilities.
 
-IMPORTANT RESEARCH REPRODUCIBILITY NOTE:
-The V4 notebook confirms the feature dimensions and scaler protocol. Exact
-numerical parity of the raw-media encoders still requires comparison with the
-Phase 6.1 feature-generation notebook, especially ResNet50 crop resize and
-normalization. Do not describe this pipeline as fully training-identical until
-that audit passes. Only load checkpoint files from trusted sources.
+The fusion architecture, label order, feature dimensions, and final scaler-fit
+protocol are checked against the Phase 6.2 training notebook. Raw media inference
+still depends on the supplied pretrained encoder checkpoints and installed
+runtime dependencies. Only load model checkpoints from trusted sources.
 """
 
 from __future__ import annotations
 
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -83,7 +83,9 @@ class BanglaMERFInference:
         if not isinstance(checkpoint, dict) or "model_state_dict" not in checkpoint:
             raise ValueError("Checkpoint does not contain model_state_dict.")
 
-        checkpoint_labels = checkpoint.get("labels", LABELS)
+        if "labels" not in checkpoint:
+            raise ValueError("Checkpoint is missing its training label order.")
+        checkpoint_labels = checkpoint["labels"]
         if list(checkpoint_labels) != list(LABELS):
             raise ValueError(
                 f"Checkpoint label order {checkpoint_labels} does not match "
@@ -191,9 +193,12 @@ class BanglaMERFInference:
           visual_features: [5, 2048]
           masks:            [tokens], [5]
         """
+        # Normalize input containers and dtypes before validating shapes.
+        text_features = np.asarray(text_features, dtype=np.float32)
+        audio_features = np.asarray(audio_features, dtype=np.float32)
+        visual_features = np.asarray(visual_features, dtype=np.float32)
         text_mask = np.asarray(text_mask, dtype=bool)
         visual_mask = np.asarray(visual_mask, dtype=bool)
-        audio_mask = np.ones(len(audio_features), dtype=bool)
 
         if text_features.shape != (128, 768):
             raise ValueError(
@@ -218,6 +223,16 @@ class BanglaMERFInference:
                 "No valid face crop was detected in the five sampled frames. "
                 "The trained V4 model requires at least one valid visual frame."
             )
+        if not (
+            np.isfinite(text_features).all()
+            and np.isfinite(audio_features).all()
+            and np.isfinite(visual_features).all()
+        ):
+            raise ValueError("Input modality features contain NaN or infinite values.")
+
+        # A single clip has no batch padding in the Phase 6.2 inference
+        # equivalent, so every WavLM frame returned for this clip is valid.
+        audio_mask = np.ones(len(audio_features), dtype=bool)
 
         text_scaled = self._scale_valid(text_features, text_mask, "text")
         audio_scaled = self._scale_valid(audio_features, audio_mask, "audio")
@@ -235,7 +250,13 @@ class BanglaMERFInference:
         }
 
         logits = self.model(batch)
+        if logits.ndim != 2 or tuple(logits.shape) != (1, len(LABELS)):
+            raise RuntimeError(
+                f"V4 model returned unexpected logits shape: {tuple(logits.shape)}."
+            )
         probabilities = torch.softmax(logits, dim=-1)[0].cpu().numpy()
+        if not np.isfinite(probabilities).all():
+            raise RuntimeError("V4 model produced non-finite class probabilities.")
         predicted_index = int(np.argmax(probabilities))
 
         return {
@@ -258,7 +279,10 @@ class BanglaMERFInference:
         if not video_path.is_file():
             raise FileNotFoundError(f"Video not found: {video_path}")
         if not isinstance(transcript, str) or not transcript.strip():
-            raise ValueError("A non-empty transcript is required.")
+            raise ValueError(
+                "A non-empty transcript is required. The V4 application "
+                "expects the transcript as user-provided text."
+            )
 
         text_x, text_mask = self.text_encoder.encode_numpy(transcript)
 
