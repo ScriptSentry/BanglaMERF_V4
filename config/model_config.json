@@ -1,0 +1,51 @@
+{
+  "project": "BanglaMERF_V4",
+  "architecture": "V4 six-direction cross-modal attention",
+  "labels": [
+    "anger",
+    "fear",
+    "joy",
+    "sadness"
+  ],
+  "inputs": {
+    "text": {
+      "encoder": "fine-tuned BanglaBERT checkpoint",
+      "hidden_dim": 768,
+      "max_length": 128,
+      "representation": "last_hidden_state token sequence",
+      "normalizer": "csebuetnlp/normalizer"
+    },
+    "audio": {
+      "encoder": "microsoft/wavlm-base-plus",
+      "sample_rate": 16000,
+      "hidden_dim": 768,
+      "representation": "last_hidden_state temporal sequence"
+    },
+    "visual": {
+      "encoder": "ImageNet-pretrained ResNet50",
+      "hidden_dim": 2048,
+      "frames_per_clip": 5,
+      "representation": "per-frame global-average-pooled features",
+      "face_crop": "largest RetinaFace crop",
+      "missing_face_policy": "zero vector and false frame mask"
+    }
+  },
+  "fusion": {
+    "hidden_dim": 256,
+    "num_heads": 4,
+    "dropout": 0.35,
+    "positional_encoding": "sinusoidal",
+    "selected_ablation": "A1_learned_pool_only",
+    "pooling": "learned",
+    "modality_gating": false,
+    "modality_dropout": 0,
+    "final_seed": 42,
+    "refit_epochs": 8
+  },
+  "feature_normalization": {
+    "method": "StandardScaler",
+    "fit_scope": "valid positions in train plus validation for final refit",
+    "scaler_file": "phase6_v4_feature_scalers.npz"
+  },
+  "status": "configuration extracted from V4 notebook; verify against uploaded checkpoint before inference"
+}
