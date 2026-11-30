@@ -20,8 +20,6 @@ from typing import Iterable, Sequence
 
 import numpy as np
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
 from PIL import Image
 
 from transformers import AutoFeatureExtractor, AutoModel, AutoTokenizer
@@ -197,89 +195,152 @@ class WavLMEncoder:
         )
 
 
-class ResNet50VisualEncoder(nn.Module):
-    """Extract one 2048-D pooled feature vector per RetinaFace crop."""
+class ResNet50VisualEncoder:
+    """Extract 2048-D frame features with the exact Phase 6.1 Keras pipeline.
+
+    Training used tf.keras.applications.ResNet50(
+        include_top=False, weights="imagenet", pooling="avg"
+    ). For each saved RetinaFace crop it performed:
+      1. OpenCV BGR image read
+      2. BGR -> RGB conversion
+      3. cv2.resize((224, 224), interpolation=cv2.INTER_AREA)
+      4. tf.keras.applications.resnet50.preprocess_input(float32 RGB)
+      5. frozen Keras ResNet50 inference
+
+    NumPy/PIL inputs to this class are interpreted as RGB, matching the
+    explicit BGR -> RGB conversion in inference.py before this encoder.
+    """
 
     def __init__(
         self,
         pretrained: bool = True,
         device: str | torch.device | None = None,
+        image_size: int = 224,
     ) -> None:
-        super().__init__()
+        self.device = _resolve_device(device)
+        self.image_size = int(image_size)
+        if self.image_size != 224:
+            raise ValueError(
+                "Phase 6.1 visual preprocessing uses a fixed 224x224 input."
+            )
+        if not pretrained:
+            raise ValueError(
+                "V4 requires ImageNet-pretrained ResNet50 weights; "
+                "randomly initialized weights are not supported."
+            )
+
         try:
-            from torchvision.models import ResNet50_Weights, resnet50
-        except Exception as exc:
+            import cv2
+            import tensorflow as tf
+        except ImportError as exc:
             raise ImportError(
-                "A working torchvision installation is required for ResNet50."
+                "The V4 visual encoder requires OpenCV and TensorFlow. "
+                "Install opencv-python-headless and tensorflow."
             ) from exc
 
-        weights = ResNet50_Weights.DEFAULT if pretrained else None
-        backbone = resnet50(weights=weights)
-        backbone.fc = nn.Identity()
-        self.backbone = backbone
-        self.device = _resolve_device(device)
-        self.to(self.device)
-        self.eval()
+        self.cv2 = cv2
+        self.tf = tf
+        available_gpus = tf.config.list_physical_devices("GPU")
+        wants_cuda = self.device.type == "cuda"
+        self.tf_device = "/GPU:0" if wants_cuda and available_gpus else "/CPU:0"
 
-        # Standard ImageNet inference transform. Confirm this against the
-        # original Phase 6.1 feature-generation notebook before claiming
-        # exact training/inference preprocessing parity.
-        self.image_size = 224
-        self.mean = torch.tensor(
-            [0.485, 0.456, 0.406], dtype=torch.float32
-        ).view(1, 3, 1, 1)
-        self.std = torch.tensor(
-            [0.229, 0.224, 0.225], dtype=torch.float32
-        ).view(1, 3, 1, 1)
+        try:
+            with tf.device(self.tf_device):
+                self.backbone = tf.keras.applications.ResNet50(
+                    include_top=False,
+                    weights="imagenet",
+                    pooling="avg",
+                    input_shape=(self.image_size, self.image_size, 3),
+                )
+        except Exception as exc:
+            raise RuntimeError(
+                "Could not load the ImageNet-pretrained TensorFlow Keras "
+                "ResNet50 required by Phase 6.1. Check TensorFlow installation "
+                "and availability of the ImageNet weights cache/network."
+            ) from exc
+
+        self.backbone.trainable = False
+        if int(self.backbone.output_shape[-1]) != 2048:
+            raise RuntimeError(
+                f"Unexpected ResNet50 output dimension: {self.backbone.output_shape}"
+            )
 
     @staticmethod
-    def _to_rgb_tensor(image: Image.Image | np.ndarray | torch.Tensor) -> torch.Tensor:
+    def _to_rgb_array(
+        image: Image.Image | np.ndarray | torch.Tensor,
+    ) -> np.ndarray:
+        """Convert supported inputs to uint8/float RGB HWC without BGR guessing."""
         if isinstance(image, Image.Image):
-            image = image.convert("RGB")
-            arr = np.asarray(image)
-            tensor = torch.from_numpy(arr.copy())
-        elif isinstance(image, np.ndarray):
-            arr = image
-            if arr.ndim != 3:
-                raise ValueError(f"Expected HWC image, got {arr.shape}.")
-            # Assume NumPy images are RGB unless explicitly converted by caller.
-            tensor = torch.from_numpy(np.asarray(arr).copy())
+            arr = np.asarray(image.convert("RGB"))
         elif isinstance(image, torch.Tensor):
             tensor = image.detach().cpu()
+            if tensor.ndim != 3:
+                raise ValueError(
+                    f"Expected a 3-D image tensor, got {tuple(tensor.shape)}."
+                )
+            if tensor.shape[0] in (1, 3, 4):
+                tensor = tensor[:3].permute(1, 2, 0)
+            elif tensor.shape[-1] in (1, 3, 4):
+                tensor = tensor[..., :3]
+            else:
+                raise ValueError(
+                    f"Cannot infer image channel axis from {tuple(tensor.shape)}."
+                )
+            arr = tensor.numpy()
+        elif isinstance(image, np.ndarray):
+            arr = image
         else:
             raise TypeError(f"Unsupported image type: {type(image)!r}")
 
-        if tensor.ndim != 3:
-            raise ValueError(f"Expected a 3-D image tensor, got {tuple(tensor.shape)}.")
+        if arr.ndim != 3:
+            raise ValueError(f"Expected HWC image, got shape {arr.shape}.")
+        if arr.shape[-1] == 4:
+            arr = arr[..., :3]
+        elif arr.shape[-1] == 1:
+            arr = np.repeat(arr, 3, axis=-1)
+        elif arr.shape[-1] != 3:
+            raise ValueError(f"Expected 1, 3, or 4 channels; got {arr.shape}.")
 
-        # Accept HWC (PIL/NumPy) and CHW tensors.
-        if tensor.shape[-1] in (1, 3, 4):
-            tensor = tensor[..., :3].permute(2, 0, 1)
-        elif tensor.shape[0] in (1, 3, 4):
-            tensor = tensor[:3]
+        if not np.isfinite(arr).all():
+            raise ValueError("Face crop contains NaN or infinite pixel values.")
+
+        if np.issubdtype(arr.dtype, np.floating):
+            arr = arr.astype(np.float32)
+            # Float images in [0, 1] are converted to the 0..255 range because
+            # the training notebook passed OpenCV uint8 pixels to preprocess_input.
+            if arr.size and float(arr.max()) <= 1.0 and float(arr.min()) >= 0.0:
+                arr = arr * 255.0
+            arr = np.clip(arr, 0.0, 255.0).astype(np.uint8)
         else:
-            raise ValueError(f"Cannot infer image channel axis from {tuple(tensor.shape)}.")
+            arr = np.clip(arr, 0, 255).astype(np.uint8)
 
-        tensor = tensor.float()
-        if tensor.max() > 1.0:
-            tensor = tensor / 255.0
-        if tensor.shape[0] == 1:
-            tensor = tensor.repeat(3, 1, 1)
-        return tensor.clamp(0.0, 1.0)
+        return np.ascontiguousarray(arr)
 
-    def preprocess(self, images: Sequence[Image.Image | np.ndarray | torch.Tensor]) -> torch.Tensor:
+    def preprocess(
+        self,
+        images: Sequence[Image.Image | np.ndarray | torch.Tensor],
+    ) -> np.ndarray:
+        """Apply Phase 6.1 OpenCV resize and Keras ResNet50 preprocessing."""
         if not images:
             raise ValueError("At least one face crop is required.")
-        batch = torch.stack([self._to_rgb_tensor(x) for x in images])
-        batch = F.interpolate(
-            batch,
-            size=(self.image_size, self.image_size),
-            mode="bilinear",
-            align_corners=False,
-        )
-        mean = self.mean.to(batch.device)
-        std = self.std.to(batch.device)
-        return (batch - mean) / std
+
+        processed = []
+        for image in images:
+            rgb = self._to_rgb_array(image)
+            resized = self.cv2.resize(
+                rgb,
+                (self.image_size, self.image_size),
+                interpolation=self.cv2.INTER_AREA,
+            )
+            # Keras ResNet50 preprocess_input expects RGB pixel values in
+            # 0..255 and internally converts RGB -> BGR and zero-centers
+            # channels using the Caffe/ImageNet convention.
+            x = self.tf.keras.applications.resnet50.preprocess_input(
+                resized.astype(np.float32)
+            )
+            processed.append(x)
+
+        return np.stack(processed).astype(np.float32)
 
     @torch.inference_mode()
     def encode(
@@ -287,7 +348,7 @@ class ResNet50VisualEncoder(nn.Module):
         face_crops: Sequence[Image.Image | np.ndarray | torch.Tensor],
         batch_size: int = 16,
     ) -> torch.Tensor:
-        """Return [number_of_crops, 2048] features in the supplied frame order."""
+        """Return [number_of_crops, 2048] frozen Keras ResNet50 features."""
         if batch_size < 1:
             raise ValueError("batch_size must be positive.")
         if not face_crops:
@@ -296,20 +357,22 @@ class ResNet50VisualEncoder(nn.Module):
         outputs = []
         for start in range(0, len(face_crops), batch_size):
             crop_batch = face_crops[start : start + batch_size]
-            x = self.preprocess(crop_batch).to(self.device)
-            outputs.append(self.backbone(x))
-        return torch.cat(outputs, dim=0)
+            x = self.preprocess(crop_batch)
+            with self.tf.device(self.tf_device):
+                features = self.backbone.predict(
+                    x, batch_size=batch_size, verbose=0
+                )
+            outputs.append(np.asarray(features, dtype=np.float32))
+
+        combined = np.concatenate(outputs, axis=0)
+        return torch.from_numpy(combined).to(self.device)
 
     def encode_five_frames(
         self,
         face_crops: Sequence[Image.Image | np.ndarray | torch.Tensor | None],
         batch_size: int = 16,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Encode exactly five sampled frames; missing crops become masked zeros.
-
-        A missing crop is represented by a zero feature and False mask, matching
-        the V4 training notebook's missing-face policy.
-        """
+        """Encode five frame slots; missing crops become zero vectors + False mask."""
         if len(face_crops) != DEFAULT_VISUAL_FRAMES:
             raise ValueError(
                 f"V4 expects {DEFAULT_VISUAL_FRAMES} sampled visual frames; "
@@ -320,7 +383,9 @@ class ResNet50VisualEncoder(nn.Module):
         features = torch.zeros(
             DEFAULT_VISUAL_FRAMES, 2048, dtype=torch.float32, device=self.device
         )
-        mask = torch.zeros(DEFAULT_VISUAL_FRAMES, dtype=torch.bool, device=self.device)
+        mask = torch.zeros(
+            DEFAULT_VISUAL_FRAMES, dtype=torch.bool, device=self.device
+        )
 
         if valid_indices:
             valid_crops = [face_crops[i] for i in valid_indices]
@@ -328,11 +393,9 @@ class ResNet50VisualEncoder(nn.Module):
             features[valid_indices] = valid_features
             mask[valid_indices] = True
 
-        if not mask.any():
-            raise ValueError(
-                "No face was detected in any sampled frame. "
-                "V4 training clips were required to have at least one valid face frame."
-            )
+        # Do not reject an all-missing clip here: Phase 6.1 explicitly represents
+        # it as five zero vectors with five False mask values. The downstream
+        # model/inference policy must decide whether such a clip is admissible.
         return features, mask
 
 
