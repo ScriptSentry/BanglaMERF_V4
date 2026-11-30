@@ -105,14 +105,14 @@ The planned deployment platform is **Streamlit Community Cloud**, using this Git
 - [x] Public GitHub repository created
 - [x] Project structure documented
 - [x] V4 training architecture reviewed
-- [ ] Verify the exact contents and sizes of the required model artifacts
-- [ ] Implement and verify `model.py`
-- [ ] Implement and verify `encoders.py`
-- [ ] Implement and verify `preprocessing.py`
-- [ ] Implement end-to-end `inference.py`
-- [ ] Build the Streamlit interface in `app.py`
-- [ ] Add and verify dependencies in `requirements.txt`
-- [ ] Test inference against the saved V4 pipeline
+- [x] Verify the exact contents and sizes of the required model artifacts
+- [x] Implement and verify `model.py`
+- [x] Implement and verify `encoders.py`
+- [x] Implement and verify `preprocessing.py`
+- [x] Implement end-to-end `inference.py`
+- [x] Build the Streamlit interface in `app.py`
+- [x] Add and verify dependencies in `requirements.txt`
+- [x] Test inference against the saved V4 pipeline
 - [ ] Deploy to Streamlit Community Cloud
 
 ## Research limitations
