@@ -7,6 +7,7 @@ import time
 import zipfile
 from pathlib import Path
 
+import cv2
 import streamlit as st
 from huggingface_hub import hf_hub_download, snapshot_download
 
@@ -19,6 +20,23 @@ ROOT = Path(".model_cache")
 ARTIFACTS = ROOT / "artifacts"
 TEXT_DIR = ARTIFACTS / "best_checkpoint"
 LOGGER = logging.getLogger("banglamerf")
+MAX_VIDEO_DURATION_SECONDS = 60
+
+
+def _video_duration_seconds(video_path: Path) -> float | None:
+    """Read container duration without decoding the full video."""
+    capture = cv2.VideoCapture(str(video_path))
+    try:
+        if not capture.isOpened():
+            return None
+        frame_count = float(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+        fps = float(capture.get(cv2.CAP_PROP_FPS))
+        if frame_count <= 0 or fps <= 0:
+            return None
+        duration = frame_count / fps
+        return duration if duration > 0 else None
+    finally:
+        capture.release()
 
 
 def current_rss_mb() -> float | None:
@@ -175,7 +193,10 @@ def main() -> None:
     video = st.file_uploader(
         "Upload video",
         type=["mp4", "mov", "avi", "mkv"],
-        help="Use a short clip with audible speech and visible face frames.",
+        help=(
+            "Use a clip up to 60 seconds with audible speech and visible face frames. "
+            "Longer clips are rejected to limit CPU/RAM use."
+        ),
     )
 
     if st.button("Analyze emotion", type="primary", use_container_width=True):
@@ -192,6 +213,19 @@ def main() -> None:
             with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as handle:
                 handle.write(video.getbuffer())
                 temp_path = Path(handle.name)
+
+            duration_seconds = _video_duration_seconds(temp_path)
+            if duration_seconds is not None and duration_seconds > MAX_VIDEO_DURATION_SECONDS:
+                st.error(
+                    f"Video is {duration_seconds:.1f} seconds long. "
+                    f"The current free-hosting limit is {MAX_VIDEO_DURATION_SECONDS} seconds."
+                )
+                st.stop()
+            if duration_seconds is None:
+                LOGGER.warning(
+                    "Could not determine video duration from container metadata; "
+                    "continuing without duration validation."
+                )
 
             rss_before_prediction = current_rss_mb()
             prediction_started = time.perf_counter()
