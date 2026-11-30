@@ -17,9 +17,12 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+import logging
+import time
 
 import numpy as np
 import torch
+from PIL import Image
 
 from encoders import (
     BanglaBERTTextEncoder,
@@ -38,6 +41,28 @@ from preprocessing import (
 DEFAULT_CHECKPOINT = Path("artifacts/phase6_v4_cross_modal_attention_best.pt")
 DEFAULT_SCALER = Path("artifacts/phase6_v4_feature_scalers.npz")
 DEFAULT_TEXT_CHECKPOINT = Path("artifacts/best_checkpoint")
+LOGGER = logging.getLogger(__name__)
+PREVIEW_FRAME_MAX_SIZE = (640, 640)
+PREVIEW_FACE_MAX_SIZE = (320, 320)
+
+
+def _current_rss_mb() -> float | None:
+    """Return current resident memory in MiB on Linux, if available."""
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as status_file:
+            for line in status_file:
+                if line.startswith("VmRSS:"):
+                    return round(int(line.split()[1]) / 1024, 1)
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _preview_rgb(image_bgr: np.ndarray, max_size: tuple[int, int]) -> np.ndarray:
+    """Create a small RGB preview without changing the model's input image."""
+    preview = Image.fromarray(image_bgr[:, :, ::-1])
+    preview.thumbnail(max_size, Image.Resampling.LANCZOS)
+    return np.asarray(preview).copy()
 
 
 class BanglaMERFInference:
@@ -275,7 +300,9 @@ class BanglaMERFInference:
         video_path: str | Path,
         transcript: str,
     ) -> dict[str, Any]:
-        """Run complete inference from a video file and its transcript."""
+        """Run complete inference and return compact, display-ready previews."""
+        started = time.perf_counter()
+        rss_before = _current_rss_mb()
         video_path = Path(video_path)
         if not video_path.is_file():
             raise FileNotFoundError(f"Video not found: {video_path}")
@@ -285,25 +312,29 @@ class BanglaMERFInference:
                 "expects the transcript as user-provided text."
             )
 
+        stage_started = time.perf_counter()
         text_x, text_mask = self.text_encoder.encode_numpy(transcript)
+        LOGGER.info("Text encoding completed in %.2fs", time.perf_counter() - stage_started)
 
         # Use a temporary WAV and always clean it up after WavLM extraction.
+        stage_started = time.perf_counter()
         audio_path = extract_audio_from_video(video_path)
         try:
             waveform, sample_rate = load_audio_mono(audio_path, 16_000)
             audio_x = self.audio_encoder.encode_numpy(waveform, sample_rate)
         finally:
             audio_path.unlink(missing_ok=True)
+            if "waveform" in locals():
+                del waveform
+        LOGGER.info("Audio extraction and encoding completed in %.2fs", time.perf_counter() - stage_started)
 
-        # Decode the five protocol frames once, retain originals for the UI,
-        # and run RetinaFace on those exact frames.
+        # Decode the five protocol frames once and run RetinaFace on those exact frames.
+        stage_started = time.perf_counter()
         frame_records = sample_video_frames(video_path)
-        face_crops = []
+        face_crops: list[np.ndarray | None] = []
         face_metadata = []
         for record in frame_records:
-            crop, face_info = detect_largest_retinaface_crop(
-                record["frame_bgr"]
-            )
+            crop, face_info = detect_largest_retinaface_crop(record["frame_bgr"])
             face_crops.append(crop)
             face_metadata.append({
                 "sample_no": record["sample_no"],
@@ -314,18 +345,23 @@ class BanglaMERFInference:
                 "face": face_info,
             })
 
-        # RetinaFace crops are returned in OpenCV BGR order; the visual
-        # encoder's NumPy convention is RGB, so convert explicitly.
-        rgb_crops = [
-            None if crop is None else crop[:, :, ::-1].copy()
-            for crop in face_crops
-        ]
-        visual_x_tensor, visual_mask_tensor = (
-            self.visual_encoder.encode_five_frames(rgb_crops)
-        )
+        # Preserve the exact model inputs. Resizing below is only for UI previews.
+        rgb_crops = [None if crop is None else crop[:, :, ::-1].copy() for crop in face_crops]
+        visual_x_tensor, visual_mask_tensor = self.visual_encoder.encode_five_frames(rgb_crops)
         visual_x = visual_x_tensor.detach().cpu().numpy().astype(np.float32)
         visual_mask = visual_mask_tensor.detach().cpu().numpy().astype(bool)
+        LOGGER.info("Frame sampling, face detection and visual encoding completed in %.2fs", time.perf_counter() - stage_started)
 
+        original_previews = [
+            _preview_rgb(record["frame_bgr"], PREVIEW_FRAME_MAX_SIZE)
+            for record in frame_records
+        ]
+        face_previews = [
+            None if crop is None else _preview_rgb(crop, PREVIEW_FACE_MAX_SIZE)
+            for crop in face_crops
+        ]
+
+        stage_started = time.perf_counter()
         result = self.predict_features(
             text_features=text_x,
             text_mask=text_mask,
@@ -333,24 +369,30 @@ class BanglaMERFInference:
             visual_features=visual_x,
             visual_mask=visual_mask,
         )
-        # Keep lightweight display-ready images with the result so the app
-        # does not decode the video or rerun face detection after prediction.
+        LOGGER.info("Fusion prediction completed in %.2fs", time.perf_counter() - stage_started)
+
         result["visual_audit"] = {
             "sampled_frames": len(face_metadata),
             "valid_face_frames": int(visual_mask.sum()),
             "face_detection": face_metadata,
-            "original_frames_rgb": [
-                record["frame_bgr"][:, :, ::-1].copy()
-                for record in frame_records
-            ],
-            "face_crops_rgb": [
-                None if crop is None else crop[:, :, ::-1].copy()
-                for crop in face_crops
-            ],
+            "original_frames_rgb": original_previews,
+            "face_crops_rgb": face_previews,
+            "preview_max_frame_size": list(PREVIEW_FRAME_MAX_SIZE),
+            "preview_max_face_size": list(PREVIEW_FACE_MAX_SIZE),
         }
         result["model"] = "BanglaMERF V4"
         result["disclaimer"] = (
             "Research prototype output; not a clinical or psychological assessment."
+        )
+
+        # Release full-resolution media and intermediate arrays before returning.
+        del frame_records, face_crops, rgb_crops
+        del text_x, text_mask, audio_x, visual_x, visual_mask
+        del visual_x_tensor, visual_mask_tensor
+        rss_after = _current_rss_mb()
+        LOGGER.info(
+            "Video inference completed in %.2fs; RSS before=%s MiB, after=%s MiB",
+            time.perf_counter() - started, rss_before, rss_after,
         )
         return result
 
