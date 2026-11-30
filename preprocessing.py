@@ -6,7 +6,10 @@ Verified project protocol:
 - The V4 feature-generation metadata describes the largest RetinaFace crop
   per sampled frame; missing-face frames are represented by zero features and
   a False visual mask.
-- WavLM input must be mono 16 kHz audio.
+- WavLM input must be mono 16 kHz audio, produced by channel averaging
+  followed by scipy.signal.resample_poly (in that order).
+- RetinaFace crops are JPEG-encoded at quality 95 before ResNet50 preprocessing,
+  matching the saved-crop/reload sequence used by Phase 3 and Phase 6.1.
 
 This module deliberately does not infer speaker identity. Selecting the largest
 face is a reproducibility rule from the V4 feature pipeline, not proof that the
@@ -36,9 +39,13 @@ JPEG_QUALITY = 95
 def extract_audio_from_video(
     video_path: str | Path,
     output_path: str | Path | None = None,
-    sample_rate: int = TARGET_AUDIO_SAMPLE_RATE,
+    sample_rate: int | None = None,
 ) -> Path:
-    """Extract mono PCM WAV from a video using ffmpeg.
+    """Extract PCM WAV while preserving the source audio channels and rate.
+
+    The training pipeline first averages channels, then resamples with
+    scipy.signal.resample_poly in load_audio_mono(). Keeping extraction at the
+    source rate ensures inference follows that same operation order.
 
     ffmpeg must be installed and available on PATH. If output_path is omitted,
     a temporary WAV is created; the caller is responsible for deleting it.
@@ -61,9 +68,13 @@ def extract_audio_from_video(
 
     command = [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-        "-i", str(source), "-vn", "-ac", "1", "-ar", str(int(sample_rate)),
-        "-c:a", "pcm_s16le", str(destination),
+        "-i", str(source), "-vn", "-c:a", "pcm_s16le",
     ]
+    if sample_rate is not None:
+        if int(sample_rate) <= 0:
+            raise ValueError("sample_rate must be positive when provided.")
+        command.extend(["-ar", str(int(sample_rate))])
+    command.append(str(destination))
     result = subprocess.run(command, capture_output=True, text=True)
     if result.returncode != 0:
         destination.unlink(missing_ok=True)
@@ -233,6 +244,19 @@ def detect_largest_retinaface_crop(
         key=lambda item: (item[0], item[1] if np.isfinite(item[1]) else -1.0),
     )
     crop = frame_bgr[y1:y2, x1:x2].copy()
+
+    # Phase 3 saved each detected crop as JPEG quality 95; Phase 6.1 then
+    # reloaded that JPEG before RGB conversion and ResNet50 preprocessing.
+    # Reproduce that encode/decode step during raw-video inference.
+    encoded_ok, encoded_crop = cv2.imencode(
+        ".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY]
+    )
+    if not encoded_ok:
+        raise RuntimeError("Could not encode selected RetinaFace crop as JPEG.")
+    crop = cv2.imdecode(encoded_crop, cv2.IMREAD_COLOR)
+    if crop is None:
+        raise RuntimeError("Could not decode selected RetinaFace JPEG crop.")
+
     metadata = {
         "detection_key": str(key),
         "x1": x1, "y1": y1, "x2": x2, "y2": y2,
